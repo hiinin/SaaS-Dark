@@ -2,11 +2,11 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { AGENT_MAP, type AgentKey, type PlatformType, type ProductionStatus } from '@/lib/constants';
 import { decryptSecret } from '@/lib/crypto';
 import { safeJsonParse } from '@/lib/utils';
-import { createLLMProvider } from './providers/llm';
+import { createLLMProvider, DEFAULT_GEMINI_MODEL } from './providers/llm';
 import { createTTSProvider } from './providers/tts';
 import { OpenAIImageProvider, PexelsProvider } from './providers/visual';
 import { createPublisherAdapter, refreshYouTubeAccessToken } from './providers/publisher';
-import type { ProductionRecord, StageResult } from './types';
+import type { LLMCompletionResult, LLMMessage, ProductionRecord, StageResult } from './types';
 
 interface ChannelRow {
   id: string;
@@ -116,7 +116,7 @@ async function resolveProviderApiKey(
     .eq('provider', provider)
     .maybeSingle();
 
-  if (data?.encrypted_api_key) {
+  if (data?.encrypted_api_key && data.status !== 'disconnected') {
     try {
       return decryptSecret(data.encrypted_api_key);
     } catch {
@@ -125,6 +125,8 @@ async function resolveProviderApiKey(
   }
 
   switch (provider) {
+    case 'gemini':
+      return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
     case 'openai':
     case 'openai_images':
       return process.env.OPENAI_API_KEY || null;
@@ -134,6 +136,77 @@ async function resolveProviderApiKey(
       return process.env.PEXELS_API_KEY || null;
     default:
       return null;
+  }
+}
+
+async function runLLMWithFallback(
+  supabase: SupabaseClient,
+  userId: string,
+  config: AgentConfigRow,
+  params: {
+    messages: LLMMessage[];
+    temperature?: number;
+    jsonMode?: boolean;
+  }
+): Promise<{ providerName: string; completion: LLMCompletionResult }> {
+  const [geminiKey, openaiKey] = await Promise.all([
+    resolveProviderApiKey(supabase, userId, 'gemini'),
+    resolveProviderApiKey(supabase, userId, 'openai'),
+  ]);
+
+  const prefersGemini = config.provider.toLowerCase() === 'gemini';
+
+  if (prefersGemini || (geminiKey && !openaiKey)) {
+    if (!geminiKey) {
+      if (openaiKey) {
+        const fallbackLlm = createLLMProvider('openai', openaiKey);
+        const completion = await fallbackLlm.complete({
+          model: config.model.startsWith('gpt-') ? config.model : 'gpt-4o-mini',
+          ...params,
+        });
+        return { providerName: fallbackLlm.name, completion };
+      }
+      throw new Error(
+        'Chave do Google Gemini não configurada. Adicione em Integrações ou defina GEMINI_API_KEY.'
+      );
+    }
+
+    const geminiLlm = createLLMProvider('gemini', geminiKey);
+    const model = config.model.startsWith('gemini-') ? config.model : DEFAULT_GEMINI_MODEL;
+    const completion = await geminiLlm.complete({ model, ...params });
+    return { providerName: geminiLlm.name, completion };
+  }
+
+  if (!openaiKey) {
+    throw new Error(
+      'Nenhuma chave de IA (Google Gemini ou OpenAI) configurada. Adicione em Integrações ou defina GEMINI_API_KEY / OPENAI_API_KEY.'
+    );
+  }
+
+  const openaiLlm = createLLMProvider('openai', openaiKey);
+  try {
+    const completion = await openaiLlm.complete({
+      model: config.model || 'gpt-4o-mini',
+      ...params,
+    });
+    return { providerName: openaiLlm.name, completion };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : '';
+    const isQuotaOrAuthError =
+      msg.includes('(429)') ||
+      msg.includes('(401)') ||
+      msg.includes('insufficient_quota') ||
+      msg.includes('credit_balance_exhausted');
+
+    if (geminiKey && isQuotaOrAuthError) {
+      const geminiLlm = createLLMProvider('gemini', geminiKey);
+      const completion = await geminiLlm.complete({
+        model: DEFAULT_GEMINI_MODEL,
+        ...params,
+      });
+      return { providerName: geminiLlm.name, completion };
+    }
+    throw err;
   }
 }
 
@@ -296,15 +369,7 @@ async function runResearcherAgent(
     message: 'Agente 01 (Pesquisador) iniciou levantamento de pauta, tendências e referências.',
   });
 
-  const apiKey = await resolveProviderApiKey(supabase, userId, 'openai');
-  if (!apiKey) {
-    throw new Error(
-      'Chave da OpenAI não configurada. Adicione em Integrações ou defina OPENAI_API_KEY.'
-    );
-  }
-
   const config = await getAgentConfig(supabase, userId, 'researcher');
-  const llm = createLLMProvider(config.provider, apiKey);
 
   // Fetch recent production topics on the same channel to avoid repetition
   const { data: recent } = await supabase
@@ -317,8 +382,7 @@ async function runResearcherAgent(
 
   const recentList = (recent ?? []).map((r) => r.title || r.topic).filter(Boolean);
 
-  const completion = await llm.complete({
-    model: config.model,
+  const { providerName, completion } = await runLLMWithFallback(supabase, userId, config, {
     temperature: Number(config.settings?.temperature ?? 0.7),
     jsonMode: true,
     messages: [
@@ -359,7 +423,7 @@ async function runResearcherAgent(
     userId,
     productionId: production.id,
     agentKey: 'researcher',
-    provider: llm.name,
+    provider: providerName,
     model: completion.model,
     operation: 'topic_research',
     inputUnits: completion.inputTokens,
@@ -407,16 +471,9 @@ async function runScriptwriterAgent(
     message: 'Agente 02 (Roteirista) estruturando gancho, narrativa, cenas e CTA.',
   });
 
-  const apiKey = await resolveProviderApiKey(supabase, userId, 'openai');
-  if (!apiKey) {
-    throw new Error('Chave da OpenAI não configurada.');
-  }
-
   const config = await getAgentConfig(supabase, userId, 'scriptwriter');
-  const llm = createLLMProvider(config.provider, apiKey);
 
-  const completion = await llm.complete({
-    model: config.model,
+  const { providerName, completion } = await runLLMWithFallback(supabase, userId, config, {
     temperature: Number(config.settings?.temperature ?? 0.75),
     jsonMode: true,
     messages: [
@@ -473,7 +530,7 @@ async function runScriptwriterAgent(
     asset_type: 'script',
     storage_path: scriptPath,
     mime_type: 'application/json',
-    source_provider: llm.name,
+    source_provider: providerName,
     license_info: 'Conteúdo original gerado para o canal',
     metadata: { model: completion.model },
   });
@@ -482,7 +539,7 @@ async function runScriptwriterAgent(
     userId,
     productionId: production.id,
     agentKey: 'scriptwriter',
-    provider: llm.name,
+    provider: providerName,
     model: completion.model,
     operation: 'script_generation',
     inputUnits: completion.inputTokens,
@@ -529,16 +586,9 @@ async function runReviewerAgent(
     message: 'Agente 03 (Revisor) analisando gramática, coerência, originalidade e direitos autorais.',
   });
 
-  const apiKey = await resolveProviderApiKey(supabase, userId, 'openai');
-  if (!apiKey) {
-    throw new Error('Chave da OpenAI não configurada.');
-  }
-
   const config = await getAgentConfig(supabase, userId, 'reviewer');
-  const llm = createLLMProvider(config.provider, apiKey);
 
-  const completion = await llm.complete({
-    model: config.model,
+  const { providerName, completion } = await runLLMWithFallback(supabase, userId, config, {
     temperature: Number(config.settings?.temperature ?? 0.2),
     jsonMode: true,
     messages: [
@@ -573,7 +623,7 @@ async function runReviewerAgent(
     userId,
     productionId: production.id,
     agentKey: 'reviewer',
-    provider: llm.name,
+    provider: providerName,
     model: completion.model,
     operation: 'script_review',
     inputUnits: completion.inputTokens,
@@ -982,16 +1032,9 @@ async function runPublisherPrepAgent(
     message: 'Agente 07 (Publicador) gerando título SEO, descrição, hashtags e thumbnail.',
   });
 
-  const apiKey = await resolveProviderApiKey(supabase, userId, 'openai');
-  if (!apiKey) {
-    throw new Error('Chave da OpenAI não configurada para o Agente Publicador.');
-  }
-
   const config = await getAgentConfig(supabase, userId, 'publisher');
-  const llm = createLLMProvider(config.provider, apiKey);
 
-  const completion = await llm.complete({
-    model: config.model,
+  const { providerName, completion } = await runLLMWithFallback(supabase, userId, config, {
     temperature: 0.65,
     jsonMode: true,
     messages: [
@@ -1026,7 +1069,7 @@ async function runPublisherPrepAgent(
     userId,
     productionId: production.id,
     agentKey: 'publisher',
-    provider: llm.name,
+    provider: providerName,
     model: completion.model,
     operation: 'publish_metadata_seo',
     inputUnits: completion.inputTokens,

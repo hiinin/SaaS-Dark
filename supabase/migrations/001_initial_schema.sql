@@ -95,7 +95,7 @@ create table if not exists public.user_integrations (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null references auth.users(id) on delete cascade,
   organization_id uuid references public.organizations(id) on delete set null,
-  provider text not null check (provider in ('openai', 'elevenlabs', 'pexels', 'openai_images', 'youtube_oauth', 'instagram_api', 'tiktok_api')),
+  provider text not null check (provider in ('gemini', 'openai', 'elevenlabs', 'pexels', 'openai_images', 'youtube_oauth', 'instagram_api', 'tiktok_api')),
   status text not null default 'disconnected' check (status in ('connected', 'disconnected', 'pending_approval', 'error')),
   encrypted_api_key text,
   key_hint text,

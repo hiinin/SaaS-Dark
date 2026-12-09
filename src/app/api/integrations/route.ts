@@ -5,6 +5,7 @@ import { encryptSecret, maskSecret } from '@/lib/crypto';
 
 const upsertIntegrationSchema = z.object({
   provider: z.enum([
+    'gemini',
     'openai',
     'elevenlabs',
     'pexels',
@@ -34,6 +35,7 @@ export async function GET() {
   return NextResponse.json({
     integrations: data ?? [],
     serverFallbacks: {
+      gemini: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
       openai: Boolean(process.env.OPENAI_API_KEY),
       elevenlabs: Boolean(process.env.ELEVENLABS_API_KEY),
       pexels: Boolean(process.env.PEXELS_API_KEY),
@@ -50,8 +52,15 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
   const parsed = upsertIntegrationSchema.safeParse(body);
   if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0];
+    const detail = firstIssue
+      ? `${firstIssue.path.join('.') || 'campo'}: ${firstIssue.message}`
+      : '';
     return NextResponse.json(
-      { error: 'Dados inválidos', details: parsed.error.flatten() },
+      {
+        error: detail ? `Dados inválidos (${detail})` : 'Dados inválidos',
+        details: parsed.error.flatten(),
+      },
       { status: 400 }
     );
   }
@@ -109,6 +118,15 @@ export async function POST(request: Request) {
     .single();
 
   if (error) {
+    if (provider === 'gemini' && error.message.includes('user_integrations_provider_check')) {
+      return NextResponse.json(
+        {
+          error:
+            'Execute a migration supabase/migrations/004_add_gemini_provider.sql no SQL Editor do Supabase para habilitar o provedor Gemini no banco (ou defina GEMINI_API_KEY no .env.local).',
+        },
+        { status: 500 }
+      );
+    }
     return NextResponse.json({ error: error.message }, { status: 500 });
   }
 

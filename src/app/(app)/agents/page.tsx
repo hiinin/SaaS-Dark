@@ -149,8 +149,18 @@ export default function AgentsPage() {
                     </label>
                     <Select
                       value={state.provider}
-                      onChange={(e) => updateField(def.key, { provider: e.target.value })}
+                      onChange={(e) => {
+                        const nextProvider = e.target.value;
+                        const nextModel =
+                          nextProvider === 'gemini' && !state.model.startsWith('gemini-')
+                            ? 'gemini-2.5-flash'
+                            : nextProvider === 'openai' && state.model.startsWith('gemini-')
+                            ? 'gpt-4o-mini'
+                            : state.model;
+                        updateField(def.key, { provider: nextProvider, model: nextModel });
+                      }}
                     >
+                      <option value="gemini">Google Gemini (Gratuito)</option>
                       <option value="openai">OpenAI</option>
                       <option value="elevenlabs">ElevenLabs</option>
                       <option value="pexels">Pexels API</option>

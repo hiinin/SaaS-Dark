@@ -14,6 +14,7 @@ interface IntegrationRow {
 }
 
 interface ServerFallbacks {
+  gemini: boolean;
   openai: boolean;
   elevenlabs: boolean;
   pexels: boolean;
@@ -23,9 +24,16 @@ interface ServerFallbacks {
 
 const PROVIDERS = [
   {
+    key: 'gemini',
+    name: 'Google Gemini API (Gratuito)',
+    description:
+      'Pesquisa, roteiro, revisão, SEO e análise com Gemini 2.5 Flash. Gere sua chave gratuita no Google AI Studio (aistudio.google.com/apikey).',
+    placeholder: 'AIza...',
+  },
+  {
     key: 'openai',
     name: 'OpenAI API',
-    description: 'Pesquisa assistida, roteirização, revisão editorial, SEO e análise.',
+    description: 'Alternativa paga para pesquisa, roteirização, revisão editorial, SEO e análise.',
     placeholder: 'sk-proj-...',
   },
   {
@@ -192,7 +200,12 @@ export default function IntegrationsPage() {
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {PROVIDERS.map((prov) => {
             const current = rows.find((r) => r.provider === prov.key);
-            const isConnected = current?.status === 'connected';
+            const hasEnvFallback = Boolean(
+              fallbacks &&
+                prov.key in fallbacks &&
+                fallbacks[prov.key as keyof ServerFallbacks]
+            );
+            const isConnected = current?.status === 'connected' || hasEnvFallback;
             return (
               <Card key={prov.key} className="space-y-4 p-5">
                 <div className="flex items-start justify-between gap-2">
@@ -210,9 +223,13 @@ export default function IntegrationsPage() {
                         : 'border-zinc-700 text-zinc-400'
                     }
                   >
-                    {isConnected ? (
+                    {current?.status === 'connected' ? (
                       <>
                         <CheckCircle2 className="h-3 w-3" /> Conectado
+                      </>
+                    ) : hasEnvFallback ? (
+                      <>
+                        <CheckCircle2 className="h-3 w-3" /> Ativo via .env
                       </>
                     ) : (
                       'Não configurado'

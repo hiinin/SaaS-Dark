@@ -134,11 +134,18 @@ export default function PipelinesPage() {
         target_duration_seconds: p.target_duration_seconds,
       }),
     });
+    const json = await res.json().catch(() => ({}));
     if (res.ok) {
       toast({
         title: 'Produção criada!',
         description: 'Acompanhe o progresso na Central de Produção.',
         variant: 'success',
+      });
+    } else {
+      toast({
+        title: 'Erro ao criar produção',
+        description: json.error || 'Verifique os dados informados.',
+        variant: 'error',
       });
     }
   }

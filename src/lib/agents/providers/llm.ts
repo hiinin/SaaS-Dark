@@ -1,5 +1,7 @@
 import type { LLMCompletionResult, LLMMessage, LLMProvider } from '../types';
 
+export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+
 const OPENAI_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
   'gpt-4o-mini': { input: 0.15, output: 0.6 },
   'gpt-4o': { input: 2.5, output: 10.0 },
@@ -7,8 +9,22 @@ const OPENAI_PRICING_PER_1M: Record<string, { input: number; output: number }> =
   'gpt-4.1': { input: 2.0, output: 8.0 },
 };
 
+const GEMINI_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
+  'gemini-2.5-flash': { input: 0.15, output: 0.6 },
+  'gemini-2.5-flash-lite': { input: 0.075, output: 0.3 },
+  'gemini-2.5-pro': { input: 1.25, output: 10.0 },
+  'gemini-2.0-flash': { input: 0.1, output: 0.4 },
+};
+
 export function estimateOpenAICost(model: string, inputTokens: number, outputTokens: number): number {
   const pricing = OPENAI_PRICING_PER_1M[model] ?? OPENAI_PRICING_PER_1M['gpt-4o-mini'];
+  const inputCost = (inputTokens / 1_000_000) * pricing.input;
+  const outputCost = (outputTokens / 1_000_000) * pricing.output;
+  return Number((inputCost + outputCost).toFixed(6));
+}
+
+export function estimateGeminiCost(model: string, inputTokens: number, outputTokens: number): number {
+  const pricing = GEMINI_PRICING_PER_1M[model] ?? GEMINI_PRICING_PER_1M[DEFAULT_GEMINI_MODEL];
   const inputCost = (inputTokens / 1_000_000) * pricing.input;
   const outputCost = (outputTokens / 1_000_000) * pricing.output;
   return Number((inputCost + outputCost).toFixed(6));
@@ -69,8 +85,109 @@ export class OpenAIProvider implements LLMProvider {
   }
 }
 
+export class GeminiProvider implements LLMProvider {
+  public readonly name = 'gemini';
+  private readonly apiKey: string;
+
+  constructor(apiKey: string) {
+    this.apiKey = apiKey;
+  }
+
+  async complete(params: {
+    model: string;
+    messages: LLMMessage[];
+    temperature?: number;
+    jsonMode?: boolean;
+  }): Promise<LLMCompletionResult> {
+    const requestedModel = params.model?.trim() || DEFAULT_GEMINI_MODEL;
+    const model = requestedModel.startsWith('gemini-') ? requestedModel : DEFAULT_GEMINI_MODEL;
+
+    const systemMessages = params.messages
+      .filter((m) => m.role === 'system')
+      .map((m) => m.content)
+      .join('\n\n');
+
+    const contents = params.messages
+      .filter((m) => m.role !== 'system')
+      .map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      }));
+
+    if (contents.length === 0) {
+      contents.push({ role: 'user', parts: [{ text: systemMessages || 'Continue.' }] });
+    }
+
+    const isVertexExpressKey = this.apiKey.trim().startsWith('AQ.');
+    const endpoint = isVertexExpressKey
+      ? `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(
+          model
+        )}:generateContent`
+      : `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent`;
+
+    const payload: Record<string, unknown> = {
+      contents,
+      generationConfig: {
+        temperature: params.temperature ?? 0.6,
+        ...(params.jsonMode ? { responseMimeType: 'application/json' } : {}),
+      },
+    };
+
+    if (systemMessages) {
+      payload.systemInstruction = {
+        parts: [{ text: systemMessages }],
+      };
+    }
+
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-goog-api-key': this.apiKey.trim(),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Google Gemini API error (${response.status}): ${errorText.slice(0, 300)}`);
+    }
+
+    const data = (await response.json()) as {
+      candidates?: Array<{
+        content?: { parts?: Array<{ text?: string }> };
+      }>;
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+      };
+      modelVersion?: string;
+    };
+
+    const parts = data.candidates?.[0]?.content?.parts ?? [];
+    const content = parts.map((p) => p.text ?? '').join('');
+    const inputTokens = data.usageMetadata?.promptTokenCount ?? 0;
+    const outputTokens = data.usageMetadata?.candidatesTokenCount ?? 0;
+    const resolvedModel = data.modelVersion || model;
+
+    return {
+      content,
+      inputTokens,
+      outputTokens,
+      model: resolvedModel,
+      estimatedCostUsd: estimateGeminiCost(model, inputTokens, outputTokens),
+    };
+  }
+}
+
 export function createLLMProvider(provider: string, apiKey: string): LLMProvider {
   switch (provider.toLowerCase()) {
+    case 'gemini':
+    case 'google':
+    case 'google_gemini':
+      return new GeminiProvider(apiKey);
     case 'openai':
     default:
       return new OpenAIProvider(apiKey);

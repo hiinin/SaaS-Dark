@@ -3,12 +3,22 @@ import { z } from 'zod';
 import { requireApiUser } from '@/lib/api-auth';
 
 const createProductionSchema = z.object({
-  channel_id: z.string().uuid('Canal inválido'),
+  channel_id: z.string().uuid('Selecione um canal válido'),
   pipeline_id: z.string().uuid().optional().nullable(),
-  topic: z.string().min(3, 'Informe um tema ou pauta').max(500),
-  title: z.string().max(180).optional(),
+  topic: z
+    .string()
+    .trim()
+    .min(3, 'O tema/pauta precisa ter pelo menos 3 caracteres')
+    .max(2000, 'O tema/pauta pode ter no máximo 2000 caracteres'),
+  title: z.string().trim().max(180).optional(),
   aspect_ratio: z.enum(['9:16', '16:9']).optional(),
-  target_duration_seconds: z.number().int().min(15).max(3600).optional().default(60),
+  target_duration_seconds: z.coerce
+    .number()
+    .int('A duração deve ser um número inteiro')
+    .min(15, 'A duração mínima é 15 segundos')
+    .max(3600, 'A duração máxima é 3600 segundos')
+    .optional()
+    .default(60),
 });
 
 export async function GET(request: Request) {
@@ -54,8 +64,13 @@ export async function POST(request: Request) {
   const body = await request.json().catch(() => null);
   const parsed = createProductionSchema.safeParse(body);
   if (!parsed.success) {
+    const flattened = parsed.error.flatten();
+    const firstIssue = parsed.error.issues[0]?.message;
     return NextResponse.json(
-      { error: 'Dados inválidos', details: parsed.error.flatten() },
+      {
+        error: firstIssue ? `Dados inválidos: ${firstIssue}` : 'Dados inválidos',
+        details: flattened,
+      },
       { status: 400 }
     );
   }

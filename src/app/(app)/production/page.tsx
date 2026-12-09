@@ -494,6 +494,8 @@ export default function ProductionCenterPage() {
             </label>
             <Textarea
               required
+              minLength={3}
+              maxLength={2000}
               rows={3}
               value={newForm.topic}
               onChange={(e) => setNewForm({ ...newForm, topic: e.target.value })}
