@@ -2,7 +2,7 @@ import type { SupabaseClient } from '@supabase/supabase-js';
 import { AGENT_MAP, type AgentKey, type PlatformType, type ProductionStatus } from '@/lib/constants';
 import { decryptSecret } from '@/lib/crypto';
 import { safeJsonParse } from '@/lib/utils';
-import { createLLMProvider, DEFAULT_GEMINI_MODEL } from './providers/llm';
+import { createLLMProvider, DEFAULT_GEMINI_MODEL, DEFAULT_GROQ_MODEL } from './providers/llm';
 import { createTTSProvider } from './providers/tts';
 import { OpenAIImageProvider, PexelsProvider } from './providers/visual';
 import { createPublisherAdapter, refreshYouTubeAccessToken } from './providers/publisher';
@@ -125,6 +125,8 @@ async function resolveProviderApiKey(
   }
 
   switch (provider) {
+    case 'groq':
+      return process.env.GROQ_API_KEY || null;
     case 'gemini':
       return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
     case 'openai':
@@ -139,6 +141,21 @@ async function resolveProviderApiKey(
   }
 }
 
+type SupportedLLMProvider = 'groq' | 'gemini' | 'openai';
+
+function resolveModelForProvider(provider: SupportedLLMProvider, configuredModel: string): string {
+  const model = configuredModel?.trim() || '';
+  if (provider === 'groq') {
+    return model && !model.startsWith('gpt-') && !model.startsWith('gemini-')
+      ? model
+      : DEFAULT_GROQ_MODEL;
+  }
+  if (provider === 'gemini') {
+    return model.startsWith('gemini-') ? model : DEFAULT_GEMINI_MODEL;
+  }
+  return model.startsWith('gpt-') ? model : 'gpt-4o-mini';
+}
+
 async function runLLMWithFallback(
   supabase: SupabaseClient,
   userId: string,
@@ -149,65 +166,70 @@ async function runLLMWithFallback(
     jsonMode?: boolean;
   }
 ): Promise<{ providerName: string; completion: LLMCompletionResult }> {
-  const [geminiKey, openaiKey] = await Promise.all([
+  const [groqKey, geminiKey, openaiKey] = await Promise.all([
+    resolveProviderApiKey(supabase, userId, 'groq'),
     resolveProviderApiKey(supabase, userId, 'gemini'),
     resolveProviderApiKey(supabase, userId, 'openai'),
   ]);
 
-  const prefersGemini = config.provider.toLowerCase() === 'gemini';
+  const keysByProvider: Record<SupportedLLMProvider, string | null> = {
+    groq: groqKey,
+    gemini: geminiKey,
+    openai: openaiKey,
+  };
 
-  if (prefersGemini || (geminiKey && !openaiKey)) {
-    if (!geminiKey) {
-      if (openaiKey) {
-        const fallbackLlm = createLLMProvider('openai', openaiKey);
-        const completion = await fallbackLlm.complete({
-          model: config.model.startsWith('gpt-') ? config.model : 'gpt-4o-mini',
-          ...params,
-        });
-        return { providerName: fallbackLlm.name, completion };
-      }
-      throw new Error(
-        'Chave do Google Gemini não configurada. Adicione em Integrações ou defina GEMINI_API_KEY.'
-      );
-    }
+  const preferredRaw = config.provider.toLowerCase();
+  const preferred: SupportedLLMProvider =
+    preferredRaw === 'groq' || preferredRaw === 'gemini' || preferredRaw === 'openai'
+      ? preferredRaw
+      : 'groq';
 
-    const geminiLlm = createLLMProvider('gemini', geminiKey);
-    const model = config.model.startsWith('gemini-') ? config.model : DEFAULT_GEMINI_MODEL;
-    const completion = await geminiLlm.complete({ model, ...params });
-    return { providerName: geminiLlm.name, completion };
-  }
+  const order: SupportedLLMProvider[] = [
+    preferred,
+    ...(['groq', 'gemini', 'openai'] as SupportedLLMProvider[]).filter((p) => p !== preferred),
+  ];
 
-  if (!openaiKey) {
+  const available = order.filter((p) => Boolean(keysByProvider[p]));
+
+  if (available.length === 0) {
     throw new Error(
-      'Nenhuma chave de IA (Google Gemini ou OpenAI) configurada. Adicione em Integrações ou defina GEMINI_API_KEY / OPENAI_API_KEY.'
+      'Nenhuma chave de IA (Groq, Google Gemini ou OpenAI) configurada. Adicione em Integrações ou defina GROQ_API_KEY / GEMINI_API_KEY / OPENAI_API_KEY.'
     );
   }
 
-  const openaiLlm = createLLMProvider('openai', openaiKey);
-  try {
-    const completion = await openaiLlm.complete({
-      model: config.model || 'gpt-4o-mini',
-      ...params,
-    });
-    return { providerName: openaiLlm.name, completion };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : '';
-    const isQuotaOrAuthError =
-      msg.includes('(429)') ||
-      msg.includes('(401)') ||
-      msg.includes('insufficient_quota') ||
-      msg.includes('credit_balance_exhausted');
+  let lastError: unknown = null;
 
-    if (geminiKey && isQuotaOrAuthError) {
-      const geminiLlm = createLLMProvider('gemini', geminiKey);
-      const completion = await geminiLlm.complete({
-        model: DEFAULT_GEMINI_MODEL,
-        ...params,
-      });
-      return { providerName: geminiLlm.name, completion };
+  for (let i = 0; i < available.length; i += 1) {
+    const provider = available[i];
+    const apiKey = keysByProvider[provider]!;
+    const llm = createLLMProvider(provider, apiKey);
+    const model = resolveModelForProvider(provider, config.model);
+
+    try {
+      const completion = await llm.complete({ model, ...params });
+      return { providerName: llm.name, completion };
+    } catch (err) {
+      lastError = err;
+      const msg = err instanceof Error ? err.message : '';
+      const canFallback =
+        i < available.length - 1 &&
+        (msg.includes('(401)') ||
+          msg.includes('(403)') ||
+          msg.includes('(429)') ||
+          msg.includes('insufficient_quota') ||
+          msg.includes('credit_balance_exhausted') ||
+          msg.includes('PERMISSION_DENIED') ||
+          msg.includes('has not been used in project'));
+
+      if (!canFallback) {
+        throw err;
+      }
     }
-    throw err;
   }
+
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Falha ao executar chamada no provedor de IA.');
 }
 
 async function getAgentConfig(

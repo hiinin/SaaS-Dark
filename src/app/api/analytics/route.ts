@@ -1,6 +1,10 @@
 import { NextResponse } from 'next/server';
 import { requireApiUser } from '@/lib/api-auth';
-import { createLLMProvider, DEFAULT_GEMINI_MODEL } from '@/lib/agents/providers/llm';
+import {
+  createLLMProvider,
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GROQ_MODEL,
+} from '@/lib/agents/providers/llm';
 import { decryptSecret } from '@/lib/crypto';
 import { safeJsonParse } from '@/lib/utils';
 
@@ -99,7 +103,7 @@ export async function POST() {
       .from('user_integrations')
       .select('provider, status, encrypted_api_key')
       .eq('user_id', ctx.user.id)
-      .in('provider', ['gemini', 'openai']),
+      .in('provider', ['groq', 'gemini', 'openai']),
     ctx.supabase
       .from('agent_configs')
       .select('provider, model')
@@ -108,7 +112,7 @@ export async function POST() {
       .maybeSingle(),
   ]);
 
-  const readKey = (prov: 'gemini' | 'openai') => {
+  const readKey = (prov: 'groq' | 'gemini' | 'openai') => {
     const row = (intRows ?? []).find((r) => r.provider === prov && r.status !== 'disconnected');
     if (row?.encrypted_api_key) {
       try {
@@ -117,23 +121,37 @@ export async function POST() {
         // Fallback to env
       }
     }
+    if (prov === 'groq') return process.env.GROQ_API_KEY || null;
     if (prov === 'gemini') return process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY || null;
     return process.env.OPENAI_API_KEY || null;
   };
 
-  const geminiKey = readKey('gemini');
-  const openaiKey = readKey('openai');
-  const useGemini =
-    agentCfg?.provider === 'gemini' ? Boolean(geminiKey) : Boolean(geminiKey && !openaiKey);
+  const keys: Record<'groq' | 'gemini' | 'openai', string | null> = {
+    groq: readKey('groq'),
+    gemini: readKey('gemini'),
+    openai: readKey('openai'),
+  };
 
-  const chosenProvider = useGemini ? 'gemini' : openaiKey ? 'openai' : null;
-  const apiKey = useGemini ? geminiKey : openaiKey;
+  const preferred =
+    agentCfg?.provider === 'groq' ||
+    agentCfg?.provider === 'gemini' ||
+    agentCfg?.provider === 'openai'
+      ? agentCfg.provider
+      : 'groq';
+
+  const order: Array<'groq' | 'gemini' | 'openai'> = [
+    preferred,
+    ...(['groq', 'gemini', 'openai'] as const).filter((p) => p !== preferred),
+  ];
+
+  const chosenProvider = order.find((p) => Boolean(keys[p])) ?? null;
+  const apiKey = chosenProvider ? keys[chosenProvider] : null;
 
   if (!chosenProvider || !apiKey) {
     return NextResponse.json(
       {
         error:
-          'Configure o Google Gemini ou a OpenAI API em Integrações para gerar insights com o Agente 08 (Analista).',
+          'Configure Groq, Google Gemini ou OpenAI API em Integrações para gerar insights com o Agente 08 (Analista).',
       },
       { status: 422 }
     );
@@ -141,11 +159,19 @@ export async function POST() {
 
   const llm = createLLMProvider(chosenProvider, apiKey);
   const chosenModel =
-    chosenProvider === 'gemini'
+    chosenProvider === 'groq'
+      ? agentCfg?.model &&
+        !agentCfg.model.startsWith('gpt-') &&
+        !agentCfg.model.startsWith('gemini-')
+        ? agentCfg.model
+        : DEFAULT_GROQ_MODEL
+      : chosenProvider === 'gemini'
       ? agentCfg?.model?.startsWith('gemini-')
         ? agentCfg.model
         : DEFAULT_GEMINI_MODEL
-      : agentCfg?.model || 'gpt-4o-mini';
+      : agentCfg?.model?.startsWith('gpt-')
+      ? agentCfg.model
+      : 'gpt-4o-mini';
 
   const completion = await llm.complete({
     model: chosenModel,

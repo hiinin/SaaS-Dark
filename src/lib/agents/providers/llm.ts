@@ -1,6 +1,7 @@
 import type { LLMCompletionResult, LLMMessage, LLMProvider } from '../types';
 
 export const DEFAULT_GEMINI_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_GROQ_MODEL = 'llama-3.3-70b-versatile';
 
 const OPENAI_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
   'gpt-4o-mini': { input: 0.15, output: 0.6 },
@@ -16,6 +17,12 @@ const GEMINI_PRICING_PER_1M: Record<string, { input: number; output: number }> =
   'gemini-2.0-flash': { input: 0.1, output: 0.4 },
 };
 
+const GROQ_PRICING_PER_1M: Record<string, { input: number; output: number }> = {
+  'llama-3.3-70b-versatile': { input: 0.59, output: 0.79 },
+  'llama-3.1-8b-instant': { input: 0.05, output: 0.08 },
+  'mixtral-8x7b-32768': { input: 0.24, output: 0.24 },
+};
+
 export function estimateOpenAICost(model: string, inputTokens: number, outputTokens: number): number {
   const pricing = OPENAI_PRICING_PER_1M[model] ?? OPENAI_PRICING_PER_1M['gpt-4o-mini'];
   const inputCost = (inputTokens / 1_000_000) * pricing.input;
@@ -25,6 +32,13 @@ export function estimateOpenAICost(model: string, inputTokens: number, outputTok
 
 export function estimateGeminiCost(model: string, inputTokens: number, outputTokens: number): number {
   const pricing = GEMINI_PRICING_PER_1M[model] ?? GEMINI_PRICING_PER_1M[DEFAULT_GEMINI_MODEL];
+  const inputCost = (inputTokens / 1_000_000) * pricing.input;
+  const outputCost = (outputTokens / 1_000_000) * pricing.output;
+  return Number((inputCost + outputCost).toFixed(6));
+}
+
+export function estimateGroqCost(model: string, inputTokens: number, outputTokens: number): number {
+  const pricing = GROQ_PRICING_PER_1M[model] ?? GROQ_PRICING_PER_1M[DEFAULT_GROQ_MODEL];
   const inputCost = (inputTokens / 1_000_000) * pricing.input;
   const outputCost = (outputTokens / 1_000_000) * pricing.output;
   return Number((inputCost + outputCost).toFixed(6));
@@ -182,8 +196,78 @@ export class GeminiProvider implements LLMProvider {
   }
 }
 
+export class GroqProvider implements LLMProvider {
+  public readonly name = 'groq';
+  private readonly apiKey: string;
+
+  constructor(apiKey: string) {
+    this.apiKey = apiKey;
+  }
+
+  async complete(params: {
+    model: string;
+    messages: LLMMessage[];
+    temperature?: number;
+    jsonMode?: boolean;
+  }): Promise<LLMCompletionResult> {
+    const requestedModel = params.model?.trim() || DEFAULT_GROQ_MODEL;
+    const isIncompatibleModel =
+      requestedModel.startsWith('gpt-') || requestedModel.startsWith('gemini-');
+    const model = isIncompatibleModel ? DEFAULT_GROQ_MODEL : requestedModel;
+
+    // Groq requires the word "json" in messages when json_object response_format is enabled
+    let messages = params.messages;
+    if (params.jsonMode && !messages.some((m) => /json/i.test(m.content))) {
+      messages = [
+        { role: 'system', content: 'Responda estritamente em formato JSON válido.' },
+        ...messages,
+      ];
+    }
+
+    const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.apiKey.trim()}`,
+      },
+      body: JSON.stringify({
+        model,
+        messages,
+        temperature: params.temperature ?? 0.6,
+        ...(params.jsonMode ? { response_format: { type: 'json_object' } } : {}),
+      }),
+    });
+
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(`Groq API error (${response.status}): ${errorText.slice(0, 300)}`);
+    }
+
+    const data = (await response.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      model?: string;
+    };
+
+    const content = data.choices?.[0]?.message?.content ?? '';
+    const inputTokens = data.usage?.prompt_tokens ?? 0;
+    const outputTokens = data.usage?.completion_tokens ?? 0;
+    const resolvedModel = data.model ?? model;
+
+    return {
+      content,
+      inputTokens,
+      outputTokens,
+      model: resolvedModel,
+      estimatedCostUsd: estimateGroqCost(resolvedModel, inputTokens, outputTokens),
+    };
+  }
+}
+
 export function createLLMProvider(provider: string, apiKey: string): LLMProvider {
   switch (provider.toLowerCase()) {
+    case 'groq':
+      return new GroqProvider(apiKey);
     case 'gemini':
     case 'google':
     case 'google_gemini':

@@ -5,6 +5,7 @@ import { encryptSecret, maskSecret } from '@/lib/crypto';
 
 const upsertIntegrationSchema = z.object({
   provider: z.enum([
+    'groq',
     'gemini',
     'openai',
     'elevenlabs',
@@ -35,6 +36,7 @@ export async function GET() {
   return NextResponse.json({
     integrations: data ?? [],
     serverFallbacks: {
+      groq: Boolean(process.env.GROQ_API_KEY),
       gemini: Boolean(process.env.GEMINI_API_KEY || process.env.GOOGLE_API_KEY),
       openai: Boolean(process.env.OPENAI_API_KEY),
       elevenlabs: Boolean(process.env.ELEVENLABS_API_KEY),
@@ -118,11 +120,16 @@ export async function POST(request: Request) {
     .single();
 
   if (error) {
-    if (provider === 'gemini' && error.message.includes('user_integrations_provider_check')) {
+    if (
+      (provider === 'groq' || provider === 'gemini') &&
+      error.message.includes('user_integrations_provider_check')
+    ) {
       return NextResponse.json(
         {
           error:
-            'Execute a migration supabase/migrations/004_add_gemini_provider.sql no SQL Editor do Supabase para habilitar o provedor Gemini no banco (ou defina GEMINI_API_KEY no .env.local).',
+            provider === 'groq'
+              ? 'Execute a migration supabase/migrations/005_add_groq_provider.sql no SQL Editor do Supabase para habilitar o provedor Groq no banco (ou defina GROQ_API_KEY no .env.local).'
+              : 'Execute a migration supabase/migrations/004_add_gemini_provider.sql no SQL Editor do Supabase para habilitar o provedor Gemini no banco (ou defina GEMINI_API_KEY no .env.local).',
         },
         { status: 500 }
       );

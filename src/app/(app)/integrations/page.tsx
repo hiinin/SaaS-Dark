@@ -14,6 +14,7 @@ interface IntegrationRow {
 }
 
 interface ServerFallbacks {
+  groq: boolean;
   gemini: boolean;
   openai: boolean;
   elevenlabs: boolean;
@@ -23,6 +24,13 @@ interface ServerFallbacks {
 }
 
 const PROVIDERS = [
+  {
+    key: 'groq',
+    name: 'Groq API (Gratuito — Recomendado)',
+    description:
+      'Ultra rápido com Llama 3.3 70B para pesquisa, roteiro, revisão, SEO e análise. Gere sua chave gratuita em console.groq.com/keys (sem Google Cloud).',
+    placeholder: 'gsk_...',
+  },
   {
     key: 'gemini',
     name: 'Google Gemini API (Gratuito)',

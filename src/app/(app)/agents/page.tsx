@@ -151,15 +151,27 @@ export default function AgentsPage() {
                       value={state.provider}
                       onChange={(e) => {
                         const nextProvider = e.target.value;
-                        const nextModel =
-                          nextProvider === 'gemini' && !state.model.startsWith('gemini-')
-                            ? 'gemini-2.5-flash'
-                            : nextProvider === 'openai' && state.model.startsWith('gemini-')
-                            ? 'gpt-4o-mini'
-                            : state.model;
+                        let nextModel = state.model;
+                        if (
+                          nextProvider === 'groq' &&
+                          (state.model.startsWith('gpt-') || state.model.startsWith('gemini-'))
+                        ) {
+                          nextModel = 'llama-3.3-70b-versatile';
+                        } else if (
+                          nextProvider === 'gemini' &&
+                          !state.model.startsWith('gemini-')
+                        ) {
+                          nextModel = 'gemini-2.5-flash';
+                        } else if (
+                          nextProvider === 'openai' &&
+                          !state.model.startsWith('gpt-')
+                        ) {
+                          nextModel = 'gpt-4o-mini';
+                        }
                         updateField(def.key, { provider: nextProvider, model: nextModel });
                       }}
                     >
+                      <option value="groq">Groq (Gratuito — Llama 3.3 70B)</option>
                       <option value="gemini">Google Gemini (Gratuito)</option>
                       <option value="openai">OpenAI</option>
                       <option value="elevenlabs">ElevenLabs</option>
